@@ -1,0 +1,278 @@
+================================================================================
+  ASSET NOTIFY — ระบบแจ้งเตือนพัสดุโรงพยาบาลผ่าน MOPHAlert/LINE
+  SYSTEM FLOW DOCUMENT  |  สร้างเมื่อ: 2026-05-20
+================================================================================
+
+────────────────────────────────────────────────────────────────────────────────
+1. ภาพรวมระบบ (Overview)
+────────────────────────────────────────────────────────────────────────────────
+
+ระบบ Asset Notify คือระบบ middleware ที่คอยตรวจสอบฐานข้อมูลโรงพยาบาล (HIS)
+แบบ Polling แล้วส่ง Flex Message แจ้งเตือนไปยังช่องทาง LINE ผ่าน MOPHAlert API
+ของกระทรวงสาธารณสุข (สธ.) ทุกครั้งที่มีใบเบิกพัสดุใหม่ หรือสถานะเปลี่ยนแปลง
+
+Tech Stack:
+  - PHP 8.2 / Laravel 12
+  - MySQL (2 connection: local asset_notify + hospital HIS DB)
+  - LINE Flex Message ผ่าน MOPHAlert API (morpromt2f.moph.go.th)
+  - Daemon: PHP CLI loop (php artisan notify:watch)
+
+────────────────────────────────────────────────────────────────────────────────
+2. การตั้งค่าก่อนใช้งาน (Initial Setup)
+────────────────────────────────────────────────────────────────────────────────
+
+  ① ไปที่หน้า /settings (รหัส: adminckhospital)
+  ② กรอกข้อมูล Hospital DB Connection:
+       - Host, Port, Database, Username, Password
+       - ชื่อ Table: sup_order / sup_order_detail
+  ③ กรอก MOPHAlert API:
+       - Endpoint: https://morpromt2f.moph.go.th/api/notify/send?messages=yes
+       - Client Key: (จาก MOPHAlert dashboard ของโรงพยาบาล)
+       - Secret Key: (จาก MOPHAlert dashboard ของโรงพยาบาล)
+  ④ กรอกชื่อโรงพยาบาล + Logo URL (สำหรับแสดงใน Flex Message)
+  ⑤ กด "ทดสอบการเชื่อมต่อ" เพื่อตรวจสอบทั้ง DB และ MOPHAlert
+
+────────────────────────────────────────────────────────────────────────────────
+3. Flow หลัก: การแจ้งเตือนอัตโนมัติ (Auto Notification)
+────────────────────────────────────────────────────────────────────────────────
+
+  [ผู้ใช้งาน HIS เบิกพัสดุ]
+         │
+         ▼
+  [Hospital DB: sup_order / sup_order_detail]
+         │   มีข้อมูล ORDER_ID ใหม่ หรือ ORDER_STATUS เปลี่ยน
+         │
+         ▼
+  [Daemon: php artisan notify:watch]  ← รันตลอด 24/7 บน Server
+         │   ทำงานทุก 60 วินาที (ปรับได้ใน Settings)
+         │
+         ▼
+  [OrderDetector::run()]
+         │
+         ├─ syncHospitalDbConfig()    ← อ่าน Settings แล้ว connect hospital DB
+         │
+         ├─ fetchLatestOrders()       ← ดึง 500 รายการล่าสุด
+         │    SQL: SELECT so.*, GROUP_CONCAT(sod.SUP_NAME)
+         │         FROM sup_order so
+         │         LEFT JOIN sup_order_detail sod ON sod.ORDER_ID = so.ORDER_ID
+         │         GROUP BY so.ORDER_ID
+         │         ORDER BY so.id DESC LIMIT 500
+         │
+         └─ processOrders()           ← วนลูปทุก ORDER
+                │
+                ├─ [ตรวจสอบ OrderSnapshot]
+                │    - ถ้า ORDER_ID ยังไม่มีใน snapshot → เป็น "ORDER ใหม่"
+                │    - ถ้ามีแล้ว แต่ last_status เปลี่ยน → เป็น "Status เปลี่ยน"
+                │    - ถ้ามีแล้ว และ status เหมือนเดิม → ข้าม (ไม่ส่ง)
+                │
+                ├─ [FlexMessageBuilder::build(status, orderData, items)]
+                │    สร้าง LINE Flex Message Bubble ตาม status:
+                │      SUCCESS → หัวเขียว  "เบิกจ่ายสำเร็จ"
+                │      ORDER   → หัวส้ม    "รอการจัดเบิก"
+                │      CANCEL  → หัวเทา    "ยกเลิกการเบิก"
+                │    เนื้อหา: ผู้เบิก, กลุ่มงาน, รายการพัสดุ, วันที่, วัตถุประสงค์
+                │
+                ├─ [MophAlertService::sendFlex()]
+                │    POST https://morpromt2f.moph.go.th/api/notify/send?messages=yes
+                │    Headers: client-key, secret-key
+                │    Body: { "messages": [
+                │              { "type": "text", "text": "..." },
+                │              { "type": "flex", "altText": "...", "contents": {...bubble...} }
+                │            ] }
+                │    → LINE ส่ง Flex Message ถึงสมาชิกทุกคนในช่อง OA
+                │
+                ├─ [NotificationLog::create()]   ← บันทึก log ทุกการส่ง
+                │
+                └─ [OrderSnapshot::updateOrCreate()]
+                     บันทึก/อัปเดต: order_id, last_status, order_by_name,
+                     order_from_depart, order_date_time, items_count, notified_at
+
+────────────────────────────────────────────────────────────────────────────────
+4. Flow: ส่งซ้ำ (Resend) จากหน้า Monitor
+────────────────────────────────────────────────────────────────────────────────
+
+  [Admin เปิดหน้า /monitor]
+         │
+         ▼
+  [เลือก ORDER แล้วกดปุ่ม "ส่งซ้ำ"]
+         │
+         ▼
+  [SweetAlert2 ยืนยัน]
+         │
+         ▼
+  [MonitorController::resend(orderId)]
+         │
+         ├─ หา OrderSnapshot จาก order_id (last_status ล่าสุด)
+         ├─ syncHospitalDbConfig()
+         ├─ JOIN sup_order + sup_order_detail โดย ORDER_ID นั้น
+         ├─ สร้าง Flex Message (ใช้ status เดิมจาก snapshot)
+         ├─ MophAlertService::sendFlex(isResend: true)
+         └─ อัปเดต notified_at ใน snapshot
+
+────────────────────────────────────────────────────────────────────────────────
+5. Flow: ประชาสัมพันธ์ (Broadcast) จากหน้า /broadcast
+────────────────────────────────────────────────────────────────────────────────
+
+  [Admin เปิดหน้า /broadcast]
+         │
+         ▼
+  [เลือก Icon + หมวดหมู่ + พิมพ์ข้อความ]
+         │
+         ▼
+  [กด "ส่งข่าวประชาสัมพันธ์" → SweetAlert2 ยืนยัน]
+         │
+         ▼
+  [fetch POST /broadcast/send (JSON)]
+         │
+         ▼
+  [BroadcastController::send()]
+         │
+         ├─ FlexMessageBuilder::buildBroadcast(icon, message, category)
+         │    Flex สีม่วง หัว "ข่าวประชาสัมพันธ์เบิกพัสดุ"
+         │    แสดง: icon, หมวด, ข้อความ, วันที่/เวลา, ชื่อโรงพยาบาล
+         │
+         ├─ MophAlertService::sendFlex()
+         │    ส่งไปยังช่อง MOPHAlert เหมือนการแจ้งเตือนปกติ
+         │
+         └─ return JSON { success: true/false, message: "..." }
+               │
+               ▼
+         [SweetAlert2 แสดงผลลัพธ์]
+
+────────────────────────────────────────────────────────────────────────────────
+6. หน้า Dashboard (/dashboard)
+────────────────────────────────────────────────────────────────────────────────
+
+  ดึงข้อมูลจาก order_snapshots (local DB):
+  - สรุปยอด SUCCESS / ORDER / CANCEL วันนี้
+  - กราฟ Chart.js แสดง 7 วัน / 30 วัน
+  - ตาราง Top 5 กลุ่มงานที่เบิกบ่อย
+  - รายการ 10 ORDER ล่าสุด
+
+────────────────────────────────────────────────────────────────────────────────
+7. Database Schema (asset_notify DB)
+────────────────────────────────────────────────────────────────────────────────
+
+  [settings]
+    key (PK) | value | description
+
+    Keys สำคัญ:
+    - hospital_db_host / port / database / username / password
+    - hospital_db_table (default: sup_order)
+    - hospital_db_detail_table (default: sup_order_detail)
+    - mophalert_endpoint
+    - mophalert_client_key
+    - mophalert_secret_key
+    - hospital_name
+    - hospital_logo_url
+    - polling_interval (วินาที, default: 60)
+
+  [order_snapshots]
+    order_id (PK, string) | header_id | last_status | order_by_name
+    order_from_depart | order_date_time | items_count | notified_at
+
+  [notification_logs]
+    id | order_id | header_id | status | order_by_name | order_from_depart
+    recipient_target_id | recipient_name | flex_json | api_response
+    is_success | is_resend | sent_at
+
+────────────────────────────────────────────────────────────────────────────────
+8. Database Schema (hospital DB — read-only)
+────────────────────────────────────────────────────────────────────────────────
+
+  [sup_order]  (ชื่อ table ปรับได้ใน Settings)
+    id | ORDER_ID | ORDER_STATUS | ORDER_BY_HR_NAME | ORDER_BY_HR_POSITION
+    ORDER_FROM_DEPART | ORDER_DATE_TIME | ORDER_FOR | RECEIVE_HR_NAME
+
+    ORDER_STATUS:
+    - "อยู่ระหว่างดำเนินการ" / คล้ายกัน → map เป็น ORDER
+    - "เสร็จสิ้น" / คล้ายกัน            → map เป็น SUCCESS
+    - "ยกเลิก" / คล้ายกัน               → map เป็น CANCEL
+
+  [sup_order_detail]  (ชื่อ table ปรับได้ใน Settings)
+    id | ORDER_ID (FK) | SUP_NAME | SUP_UNIT_ID | SUP_UNIT_NAME
+
+    JOIN: sup_order LEFT JOIN sup_order_detail ON ORDER_ID
+
+────────────────────────────────────────────────────────────────────────────────
+9. การรัน Daemon
+────────────────────────────────────────────────────────────────────────────────
+
+  วิธีที่ 1 — รันตรงใน Terminal:
+    cd C:\xampp\htdocs\asset_notify
+    php artisan notify:watch
+
+  วิธีที่ 2 — ผ่าน start-daemon.bat (ดับเบิลคลิก):
+    ไฟล์: C:\xampp\htdocs\asset_notify\start-daemon.bat
+
+  หยุด Daemon: กด Ctrl+C ใน Terminal
+
+  Log ดูได้ที่:
+    C:\xampp\htdocs\asset_notify\storage\logs\laravel.log
+
+────────────────────────────────────────────────────────────────────────────────
+10. Artisan Commands พิเศษ
+────────────────────────────────────────────────────────────────────────────────
+
+  php artisan notify:watch
+    → รัน Daemon หลัก (Polling ทุก 60s)
+
+  php artisan order:backfill-datetimes
+    → เติม order_date_time ให้ order_snapshots เก่าที่ค่ายัง NULL
+      (ใช้ครั้งเดียวหลังจากอัปเดตระบบ)
+
+────────────────────────────────────────────────────────────────────────────────
+11. KEY FILES
+────────────────────────────────────────────────────────────────────────────────
+
+  app/Services/OrderDetector.php       — Logic ตรวจจับ ORDER ใหม่/เปลี่ยน status
+  app/Services/FlexMessageBuilder.php  — สร้าง LINE Flex Message JSON
+  app/Services/MophAlertService.php    — ยิง HTTP ไปยัง MOPHAlert API
+  app/Console/Commands/NotifyWatch.php — Daemon loop artisan command
+  app/Http/Controllers/
+    DashboardController.php            — หน้า Dashboard
+    MonitorController.php              — หน้า Monitor + Resend
+    BroadcastController.php            — หน้า ประชาสัมพันธ์
+    SettingsController.php             — หน้า ตั้งค่า
+  app/Models/
+    OrderSnapshot.php                  — State ล่าสุดของแต่ละ ORDER
+    NotificationLog.php                — Log การส่งแจ้งเตือน
+    Setting.php                        — Key-Value config
+  resources/views/
+    layouts/app.blade.php              — Layout หลัก (Sidebar + Topbar)
+    dashboard/index.blade.php          — Dashboard UI
+    monitor/index.blade.php            — Monitor UI
+    broadcast/index.blade.php          — Broadcast UI
+    settings/index.blade.php           — Settings UI
+
+────────────────────────────────────────────────────────────────────────────────
+12. MOPHAlert API Reference
+────────────────────────────────────────────────────────────────────────────────
+
+  Endpoint : https://morpromt2f.moph.go.th/api/notify/send?messages=yes
+  Method   : POST
+  Headers  :
+    Content-Type : application/json
+    client-key   : <จาก MOPHAlert dashboard>
+    secret-key   : <จาก MOPHAlert dashboard>
+
+  Body (ส่ง Text + Flex พร้อมกัน):
+    {
+      "messages": [
+        { "type": "text", "text": "ข้อความสรุป..." },
+        {
+          "type": "flex",
+          "altText": "ข้อความ fallback...",
+          "contents": { ...LINE Flex Bubble JSON... }
+        }
+      ]
+    }
+
+  หมายเหตุ:
+  - ส่งไปยังสมาชิกทุกคนในช่อง OA ของโรงพยาบาลพร้อมกัน (Broadcast)
+  - ไม่สามารถเลือก target รายบุคคลได้ผ่าน API นี้
+  - null ใน contents array จะทำให้ LINE API reject → ใช้ array_filter() ก่อนเสมอ
+
+================================================================================
+  END OF DOCUMENT
+================================================================================

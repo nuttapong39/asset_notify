@@ -1,0 +1,16 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(Get-Content \"C:\\\\xampp\\\\htdocs\\\\asset_notify\\\\storage\\\\logs\\\\laravel.log\" -Tail 80)",
+      "Bash(php -l app/Services/FlexMessageBuilder.php)",
+      "Bash(php -l app/Services/OrderDetector.php)",
+      "Bash(php -l app/Http/Controllers/MonitorController.php)",
+      "Bash(php -l app/Http/Controllers/SettingsController.php)",
+      "Bash(curl -s \"http://localhost/asset_notify/public/\")",
+      "Bash(curl -s \"http://localhost/asset_notify/public/monitor\")",
+      "Bash(git init *)",
+      "Bash(git remote *)",
+      "Bash(git add *)"
+    ]
+  }
+}
