@@ -35,4 +35,9 @@ return [
         ],
     ],
 
+    // รหัสผ่านหน้า /settings — ตั้งใน .env เท่านั้น ห้าม commit
+    'settings' => [
+        'password' => env('SETTINGS_PASSWORD'),
+    ],
+
 ];

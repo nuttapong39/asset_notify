@@ -15,7 +15,7 @@ npm run build
 ```
 
 ## ⚙️ การตั้งค่า
-เข้า `/settings` → รหัสผ่าน: `adminckhospital`
+เข้า `/settings` → ใช้รหัสผ่านที่ผู้ดูแลระบบกำหนด (ไม่เก็บไว้ใน repo)
 
 ## 🤖 รัน Daemon
 ดับเบิ้ลคลิก `start-daemon.bat` หรือ:

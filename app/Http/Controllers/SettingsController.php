@@ -13,8 +13,6 @@ use Illuminate\Support\Facades\Log;
 
 class SettingsController extends Controller
 {
-    private const PASSWORD = 'adminckhospital';
-
     public function index(Request $request)
     {
         if (!session('settings_unlocked')) {
@@ -27,7 +25,9 @@ class SettingsController extends Controller
 
     public function unlock(Request $request)
     {
-        if ($request->input('password') === self::PASSWORD) {
+        // รหัสผ่านอยู่ใน .env (SETTINGS_PASSWORD) เท่านั้น ถ้ายังไม่ได้ตั้งค่า จะปลดล็อกไม่ได้
+        $expected = (string) config('services.settings.password');
+        if ($expected !== '' && hash_equals($expected, (string) $request->input('password'))) {
             session(['settings_unlocked' => true]);
             return redirect()->route('settings.index');
         }

@@ -21,7 +21,7 @@ Tech Stack:
 2. การตั้งค่าก่อนใช้งาน (Initial Setup)
 ────────────────────────────────────────────────────────────────────────────────
 
-  ① ไปที่หน้า /settings (รหัส: adminckhospital)
+  ① ไปที่หน้า /settings (ใช้รหัสผ่านที่ผู้ดูแลระบบกำหนด)
   ② กรอกข้อมูล Hospital DB Connection:
        - Host, Port, Database, Username, Password
        - ชื่อ Table: sup_order / sup_order_detail
